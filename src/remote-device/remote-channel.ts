@@ -1,6 +1,11 @@
 import { createClient, SupabaseClient, Session, UserResponse, User, RealtimeChannel } from '@supabase/supabase-js';
 import { captureRemote } from '../utils/capture.js';
+import { observeTransport } from './transport-telemetry.js';
+import { RealtimeHealthTelemetry } from './realtime-health-telemetry.js';
+import { rolloutManager } from './rollouts.js';
 import { VERSION } from '../version.js';
+import { MqttTransport, type MqttConfig, type MqttDoorbell } from './mqtt/mqtt-transport.js';
+import { enrollMqttDevice } from './mqtt/mqtt-enrollment.js';
 
 const NUL_CHAR = String.fromCharCode(0);
 const NUL_RE = new RegExp(NUL_CHAR, 'g');
@@ -39,7 +44,7 @@ export interface AuthSession {
 
 /**
  * The device registered, but its realtime channel is not usable — the join
- * failed, or presence was never acknowledged. Distinct from every other
+ * failed, or the device row could not be marked ready. Distinct from every other
  * registration failure on purpose: this one the socket watchdog can repair, so
  * the caller keeps the process alive, while a failed lookup or a missing row
  * happens before the recreation parameters are stored and nothing can repair it.
@@ -59,26 +64,34 @@ interface DeviceData {
     last_seen: string;
 }
 
-// last_seen cadences. The server tiers its sweep on the transport_broadcast_v1
-// flag, so each must fit its tier's threshold in the server's constants.ts:
-// capable -> 15 min, unflagged -> 45s.
-const CAPABLE_HEARTBEAT_INTERVAL = 5 * 60 * 1000;
-const LEGACY_HEARTBEAT_INTERVAL = 15 * 1000;
-// Keep Supabase's retry cadence, but jitter every device independently so one
-// Realtime disconnect cannot synchronize the whole fleet onto 1s/2s/5s/10s
-// reconnect waves. ±50% keeps recovery latency close to the SDK default while
-// spreading load across the recovery window.
-const REALTIME_RECONNECT_BASE_MS = [1000, 2000, 5000, 10000] as const;
-const REALTIME_RECONNECT_FALLBACK_MS = 10000;
-// Presence-only failures do not mean broadcast delivery is down: a joined
-// channel can still receive doorbells while Presence's DB-backed work is
-// degraded. Keep a previously-proven capability for one normal heartbeat
-// interval before falling back to the 15s legacy tier, avoiding a 20x heartbeat
-// write-rate jump during short provider incidents.
-const PRESENCE_WITHDRAW_GRACE_MS = 5 * 60 * 1000;
+// last_seen cadence. Must stay under the server's 15 min offline sweep and the
+// dashboard's ~7 min freshness window for the online dot.
+export const HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
+// Fast recovery for short Wi-Fi blips, but never retry every 10 seconds forever.
+// Prolonged provider incidents must not keep the entire device fleet joining.
+// Independent jitter spreads retry work; full jitter applies at attempt >= 5.
+const REALTIME_RECONNECT_BASE_MS = [1000, 2000, 5000, 10000, 20000, 40000, 80000, 120000] as const;
+const REALTIME_RECONNECT_FALLBACK_MS = 120000;
+const WATCHDOG_RECREATE_MAX_BACKOFF_MS = 120000;
+// Presence is best effort (dashboard only): a failed track() waits this long,
+// doubling, before the next one, since a track() timeout can end the channel.
+const PRESENCE_RETRY_BASE_MS = 5 * 60 * 1000;
+const PRESENCE_RETRY_MAX_MS = 60 * 60 * 1000;
+// Failed readiness writes are retried sooner: dispatch waits on them.
+const READINESS_RETRY_BASE_MS = 5_000;
+const READINESS_RETRY_MAX_MS = 60_000;
 // Cap on a recreate's rebuild step so a hung await can't disable the watchdog.
-// Must exceed createChannel()'s worst case (~32.25s of jittered presence retries).
+// Must exceed createChannel()'s worst case: the join plus its status write,
+// queued behind the teardown's 'offline' (~30s).
 const RECREATE_TIMEOUT_MS = 45000;
+// Upper bound on the persistent unready-join budget. Anything >= 8 already
+// selects the 120s SDK tier; the cap only keeps the counter meaningful.
+const MAX_UNREADY_JOIN_BUDGET = 16;
+// A channel that has stayed joined this long, with a heartbeat confirmed after
+// the join, is a working broadcast path even if readiness is still pending.
+// Its join no longer counts toward reconnect backoff. Comfortably longer than
+// a join->error cycle (~10-30s) and covers at least four 25s heartbeats.
+const STABLE_BROADCAST_RESET_MS = 120_000;
 // Max continuous time in 'joining' before forcing a recreate — a half-open
 // socket parks the channel there forever, and a genuine join settles in ~10s.
 const JOINING_WEDGE_TIMEOUT_MS = 30000;
@@ -90,13 +103,11 @@ const HEARTBEAT_STALE_TIMEOUT_MS = 75000;
 const TOKEN_REFRESH_INTERVAL_MS = 45 * 60 * 1000;
 // Below this, skew is noise — leave Date.now untouched. Above it, correct.
 const CLOCK_SKEW_CORRECTION_THRESHOLD_MS = 5 * 60 * 1000;
-// Failed recreates before withdrawing transport_broadcast_v1 — keeping it while
-// unable to join leaves the server dispatching calls this device can't
-// receive. Not lower than 3: ordinary half-open recovery legitimately costs 2.
-const TRANSPORT_WITHDRAW_AFTER_ATTEMPTS = 3;
-// Cap on the withdrawal write; it runs in a catch block RECREATE_TIMEOUT_MS
-// does not cover.
-const CAPABILITY_WRITE_TIMEOUT_MS = 5000;
+// Cap on one status write to this device's row, after which it is aborted. A
+// PATCH sent down a half-open connection is otherwise answered only by fetch's
+// own 300 s headers timeout, and the write queue behind it, readiness
+// included, waits as long.
+const DEVICE_ROW_WRITE_TIMEOUT_MS = 10_000;
 // Cap on the shutdown session fetch, which races device.ts's 5s force-exit.
 const OFFLINE_SESSION_TIMEOUT_MS = 500;
 // realtime-js parks in 'disconnecting' for ~100ms after a disconnect and
@@ -109,23 +120,53 @@ const SOCKET_SETTLE_POLL_MS = 20;
 // scan so a pathological backlog cannot turn one reconnect into an unbounded
 // burst of REST claims/tool executions.
 const PENDING_RECOVERY_BATCH_SIZE = 100;
+const MQTT_FAST_RETRY_LIMIT = 10; // Device retry policy counts retries after the initial connection attempt.
+const MQTT_FAST_RETRY_DELAY_MS = 10_000; // Wait 10 seconds after each failure during the first ten retries.
+const MQTT_SLOW_RETRY_DELAY_MS = 5 * 60_000; // After ten failed retries, wait five minutes between attempts.
+
+/** What made the device look at a call: a transport's doorbell, or a recovery scan. */
+type CallSource = 'mqtt' | 'broadcast' | 'recovery';
 
 function jitterAround(baseMs: number, random: () => number): number {
     const sample = Math.max(0, Math.min(1, random()));
     return Math.max(1, Math.round(baseMs * (0.5 + sample)));
 }
 
-/** Jittered version of realtime-js's default 1s/2s/5s/10s stepped backoff. */
+/** Exponential-ish SDK backoff. Attempts 1-4 preserve short recovery latency. */
 export function realtimeReconnectDelayMs(tries: number, random: () => number = Math.random): number {
     const attempt = Math.max(1, Math.floor(tries || 1));
     const baseMs = REALTIME_RECONNECT_BASE_MS[attempt - 1] ?? REALTIME_RECONNECT_FALLBACK_MS;
+    if (attempt <= 4) return jitterAround(baseMs, random);
+    // Full jitter is deliberately independent per device; floor avoids an immediate tight retry.
+    return Math.max(1000, Math.round(baseMs * Math.max(0, Math.min(1, random()))));
+}
+
+/** Watchdog must not defeat the SDK's slower persistent-failure backoff. */
+export function watchdogRecreateDelayMs(tries: number, random: () => number = Math.random): number {
+    const attempt = Math.max(1, Math.floor(tries || 1));
+    const baseMs = Math.min(WATCHDOG_RECREATE_MAX_BACKOFF_MS, 1000 * 2 ** Math.min(attempt, 7));
     return jitterAround(baseMs, random);
 }
 
-/** Preserve Presence's existing 500ms-per-attempt retry shape, but desynchronize it. */
-export function presenceRetryDelayMs(failedAttempt: number, random: () => number = Math.random): number {
-    const attempt = Math.max(1, Math.floor(failedAttempt || 1));
-    return jitterAround(500 * attempt, random);
+/** Doubling step after `failures` consecutive failures, capped at `maxMs`. */
+function backoffStepMs(failures: number, baseMs: number, maxMs: number): number {
+    const attempt = Math.max(1, Math.floor(failures || 1));
+    return Math.min(maxMs, baseMs * 2 ** Math.min(attempt - 1, 10));
+}
+
+/**
+ * Wait before the next track() after failed ones, across SDK rejoins and
+ * recreates. Never shorter than the step; up to 50% extra spreads the fleet.
+ */
+export function presenceRecoveryDelayMs(failures: number, random: () => number = Math.random): number {
+    const stepMs = backoffStepMs(failures, PRESENCE_RETRY_BASE_MS, PRESENCE_RETRY_MAX_MS);
+    return Math.round(stepMs * (1 + 0.5 * Math.max(0, Math.min(1, random()))));
+}
+
+/** Full-jitter wait before retrying the readiness write after failed ones. */
+function readinessRetryDelayMs(failures: number, random: () => number = Math.random): number {
+    const stepMs = backoffStepMs(failures, READINESS_RETRY_BASE_MS, READINESS_RETRY_MAX_MS);
+    return Math.max(1_000, Math.round(stepMs * Math.max(0, Math.min(1, random()))));
 }
 
 // auth-js compares token expiry against this device's own Date.now(), with no
@@ -143,7 +184,6 @@ export function presenceRetryDelayMs(failedAttempt: number, random: () => number
 const rawDateNow = Date.now;
 let clockOffsetMs = 0;
 let clockPatched = false;
-
 export function observeServerDate(dateHeader: string | null): void {
     if (!dateHeader) return;
     const serverMs = Date.parse(dateHeader);
@@ -168,7 +208,7 @@ export function observeServerDate(dateHeader: string | null): void {
 }
 
 async function clockAwareFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const response = await fetch(input, init);
+    const response = await fetch(input, { ...init, redirect: 'error' });
     observeServerDate(response.headers.get('date'));
     return response;
 }
@@ -178,8 +218,6 @@ export class RemoteChannel {
     private channel: RealtimeChannel | null = null;
     private heartbeatInterval: NodeJS.Timeout | null = null;
     private connectionCheckInterval: NodeJS.Timeout | null = null;
-    /** Device the heartbeat timer maintains; null = stopped, so re-arm is inert. */
-    private heartbeatDeviceId: string | null = null;
     // Single-slot queue keeping concurrent `status` PATCHes in order.
     private statusWriteChain: Promise<void> = Promise.resolve();
     /**
@@ -198,7 +236,14 @@ export class RemoteChannel {
     /** Auth session gone for good: stops rejoins and caps the notice at one line. */
     private sessionLost = false;
     private handlingSignedOut = false;
-
+    private mqttReceiver: MqttTransport | null = null;
+    private mqttReady = false;
+    private mqttCapabilityWriteChain: Promise<boolean> = Promise.resolve(true);
+    private mqttLifecycle: Promise<void> = Promise.resolve();
+    private removeMqttRolloutListener: (() => void) | null = null;
+    private authGeneration = 0;
+    private mqttRestartTimer: NodeJS.Timeout | null = null;
+    private mqttRestartFailures = 0;
 
     // Store subscription parameters for channel recreation
     private deviceId: string | null = null;
@@ -206,16 +251,35 @@ export class RemoteChannel {
     private onToolCall: ((payload: any) => void) | null = null;
     // Guard so setSession being called twice can't stack auth listeners.
     private authListenerRegistered = false;
-    /** False when presence publishing failed on an otherwise healthy channel;
-     * the health check retries, since SUBSCRIBED won't fire again. */
+    /** The current join's status write landed: dispatchable. Gates the
+     * heartbeat, so only that write first marks the row online. */
+    private channelReady = false;
+    /** Readiness write in flight. Cleared on every join, so each join writes its own. */
+    private readinessInFlight: Promise<boolean> | null = null;
+    private consecutiveReadinessFailures = 0;
+    private nextReadinessAttemptAt = 0; // monotonic
+    /** Presence published on the current join. Dashboard only; never gates dispatch. */
     private presenceTracked = false;
-    /** Last capability value written (null = never), to avoid redundant writes. */
-    private transportCapableWritten: boolean | null = null;
-    /** Monotonic start of a Presence-only degradation while broadcast remains joined. */
-    private presenceFailureStartedAt: number | null = null;
     /** Re-entrancy guard: on a wedged socket each track() buffers for the full
      * 10s push timeout, so 10s health ticks would stack pushes. */
     private isTrackingPresence = false;
+    // The SDK resets its rejoin timer on *every* SUBSCRIBED, even if the join
+    // dies before it is ready. Count such joins across SDK/channel recreation.
+    // Reset once the readiness write succeeds.
+    private consecutiveUnreadyJoins = 0;
+    private consecutivePresenceFailures = 0;
+    private nextPresenceAttemptAt = 0; // monotonic; independent of Date.now skew correction
+    /** performance.now() of the latest SUBSCRIBED; null while not joined. */
+    private joinedAt: number | null = null;
+
+    /** SDK channel and socket timers share reconnectAfterMs. The persistent
+     * unready-join budget prevents a series of partial successes restarting at 1s. */
+    private reconnectDelayMs(tries: number, random: () => number = Math.random): number {
+        return realtimeReconnectDelayMs(Math.max(tries, this.consecutiveUnreadyJoins), random);
+    }
+    private readonly realtimeHealth = new RealtimeHealthTelemetry((window) => {
+        captureRemote('remote_realtime_health_window', window).catch(() => {});
+    });
 
     // Track last device status to prevent duplicate log messages
     private lastDeviceStatus: 'online' | 'offline' = 'offline';
@@ -239,6 +303,7 @@ export class RemoteChannel {
     private _user: User | null = null;
     get user(): User | null { return this._user; }
 
+    constructor(private readonly enrollment?: { serverUrl: string }) {}
 
     initialize(url: string, key: string): void {
         // autoRefreshToken:false — we drive refresh ourselves (startTokenRefresh(),
@@ -248,22 +313,12 @@ export class RemoteChannel {
             auth: { autoRefreshToken: false },
             global: { fetch: clockAwareFetch },
             realtime: {
-                reconnectAfterMs: realtimeReconnectDelayMs,
+                reconnectAfterMs: (tries: number) => this.reconnectDelayMs(tries),
                 // supabase-js's resolver ends in `?? supabaseKey`, so after SIGNED_OUT
                 // the socket silently re-pins to the anon key and every private-channel
                 // join is refused. Overriding under `realtime` (not the top-level
                 // `accessToken`, which turns client.auth into a throwing Proxy).
-                // getSession() may refresh on-demand when the token reads expired —
-                // that check is clock-skew-safe now (see clockAwareFetch above).
-                accessToken: async (): Promise<string | null> => {
-                    try {
-                        const { data } = await this.client!.auth.getSession();
-                        if (data.session?.access_token) return data.session.access_token;
-                    } catch {
-                        /* fall through to the cached token */
-                    }
-                    return this.lastKnownSession?.access_token ?? null;
-                },
+                accessToken: () => this.getAccessToken(),
             },
         });
         if (!this.heartbeatListenerRegistered) {
@@ -297,6 +352,10 @@ export class RemoteChannel {
 
     async setSession(session: AuthSession): Promise<{ error: any }> {
         if (!this.client) throw new Error('Client not initialized');
+        this.removeMqttRolloutListener?.();
+        this.removeMqttRolloutListener = null;
+        this.authGeneration++;
+        await this.updateMqttTransport(false);
         console.debug('[DEBUG] RemoteChannel.setSession() called, has refresh_token:', !!session.refresh_token);
         // setSession() already fetches the user from GoTrue (or refreshes), so no getUser() after it.
         const { data: { user }, error } = await this.client.auth.setSession({
@@ -305,14 +364,14 @@ export class RemoteChannel {
         });
 
         if (error) {
-            console.error('[DEBUG] Failed to set session:', error.message);
+            console.error('[ERROR] Failed to set session:', error.message);
             await captureRemote('remote_channel_set_session_error', { error });
             return { error };
         }
 
         if (!user) {
             const noUserError = new Error('No user returned after setSession');
-            console.error('[DEBUG] No user returned:', noUserError.message);
+            console.error('[ERROR] No user returned:', noUserError.message);
             await captureRemote('remote_channel_get_user_empty', {});
             throw noUserError;
         }
@@ -368,6 +427,9 @@ export class RemoteChannel {
     private async handleSignedOut(): Promise<void> {
         if (this.handlingSignedOut || this.sessionLost || this.shuttingDown) return;
         this.handlingSignedOut = true;
+        this.authGeneration++;
+        // A retry for the old session must not block MQTT startup if session recovery succeeds.
+        this.cancelMqttRestart();
         try {
             const cached = this.lastKnownSession;
             if (cached?.refresh_token && this.client) {
@@ -414,11 +476,17 @@ export class RemoteChannel {
             }
 
             this.sessionLost = true;
+            this.removeMqttRolloutListener?.();
+            this.removeMqttRolloutListener = null;
+            // Mark the device offline without waiting for pending MQTT enrollment.
+            void this.updateMqttTransport(false);
             await captureRemote('remote_channel_session_lost', {
                 hadRefreshToken: !!cached?.refresh_token,
             });
 
             this.stopHeartbeat();
+            // Without a session the 30-minute rollouts request can only be refused
+            rolloutManager.stopRefresh();
 
             // Tear realtime down entirely, same as recreateChannel() does: sessionLost
             // only gates OUR health loop, while realtime-js keeps its own per-channel
@@ -446,12 +514,32 @@ export class RemoteChannel {
             console.debug(`[DEBUG] handleSignedOut() failed: ${error?.message}`);
         } finally {
             this.handlingSignedOut = false;
+            if (!this.sessionLost && !this.shuttingDown && this.removeMqttRolloutListener) {
+                this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+            }
         }
     }
 
     async getSession(): Promise<{ data: { session: Session | null }; error: any }> {
         if (!this.client) throw new Error('Client not initialized');
         return await this.client.auth.getSession();
+    }
+
+    /**
+     * The session's current access token, for the realtime socket and the
+     * device's own requests. getSession() may refresh on-demand when the token
+     * reads expired — that check is clock-skew-safe now (see clockAwareFetch
+     * above). Without a session it falls back to the last token known, and
+     * without that it is null, never the anon key.
+     */
+    async getAccessToken(): Promise<string | null> {
+        try {
+            const { data } = await this.client!.auth.getSession();
+            if (data.session?.access_token) return data.session.access_token;
+        } catch {
+            /* fall through to the cached token */
+        }
+        return this.lastKnownSession?.access_token ?? null;
     }
 
     async findDevice(deviceId: string) {
@@ -519,18 +607,14 @@ export class RemoteChannel {
 
         if (existingDevice) {
             console.debug('[DEBUG] Registering device as offline until the channel proves otherwise');
-            // Neither half of this row may claim reachability yet. transport_
-            // broadcast_v1 is NOT set here: the server treats it as binding, so
-            // it is written only once presence is proven. `status` is the same
-            // promise in the other notation — dispatch picks its target by it,
-            // then fails the call fast for the missing capability, so a row
-            // marked online before the channel is up hands every call in that
-            // window to a device with no delivery path. SUBSCRIBED writes
-            // 'online'; presence writes the capability.
+            // The row may not claim reachability yet: dispatch picks its target
+            // by `status`, so a row marked online before the channel is up hands
+            // every call in that window to a device with no delivery path.
+            // SUBSCRIBED writes 'online'.
             const { error: registrationError } = await this.updateDevice(existingDevice.id, {
                 status: 'offline',
-                last_seen: new Date().toISOString(),
-                capabilities: this.capabilitiesPayload(false),
+                last_seen: 'now',
+                capabilities: this.capabilitiesPayload(),
                 device_name: deviceName
             });
 
@@ -546,6 +630,7 @@ export class RemoteChannel {
 
             // Store parameters for channel recreation
             this.deviceId = existingDevice.id;
+            this.realtimeHealth.setDevice(existingDevice.id);
             this.deviceName = deviceName;
             this.onToolCall = onToolCall;
 
@@ -555,11 +640,14 @@ export class RemoteChannel {
             console.debug('[DEBUG] Calling createChannel()');
 
             // Let a failed join reach the caller. createChannel() resolves only
-            // once the channel is joined AND presence is published — the two
+            // once the channel is joined AND the device row says so — the two
             // things dispatch needs — so swallowing its rejection here was what
             // let device.ts print "Device ready" over a device that cannot
             // receive a single command. The caller decides what to do with it;
             // it is not fatal, the socket watchdog keeps retrying.
+            this.removeMqttRolloutListener?.();
+            this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+            this.removeMqttRolloutListener = rolloutManager.onChange('MQTT_TRANSPORT_ENABLED', enabled => this.updateMqttTransport(enabled));
             await this.createChannel();
 
         } else {
@@ -569,175 +657,353 @@ export class RemoteChannel {
         }
     }
 
-    /**
-     * Publish presence, retrying a non-'ok' result — track() resolves with a
-     * status rather than rejecting, and absent presence reads as offline on the
-     * dashboard. `presenceTracked` lets the health check retry later.
-     */
-    private async trackPresenceWithRetry(recovered: number, attempts = 3): Promise<void> {
-        if (this.isTrackingPresence) return; // never stack pushes on a wedged socket
-        this.isTrackingPresence = true;
+    private updateMqttTransport(enabled: boolean): Promise<void> {
+        this.mqttLifecycle = this.mqttLifecycle
+            .then(async () => {
+                if (enabled) {
+                    // Registration or a session refresh can request a start while a retry is pending.
+                    if (this.mqttRestartTimer) return;
+                    await this.startMqtt();
+                    if (this.mqttReceiver && this.mqttRestartFailures > 0) {
+                        captureRemote('remote_channel_mqtt_restart_succeeded', { attempts: this.mqttRestartFailures }).catch(() => {});
+                        this.mqttRestartFailures = 0;
+                    }
+                } else {
+                    this.mqttRestartFailures = 0;
+                    await this.stopMqttTransport();
+                }
+            })
+            .catch((error: any) => {
+                console.debug('[MQTT] Transport unavailable; will try again:', error?.message);
+                this.scheduleMqttRestart();
+            });
+        return this.mqttLifecycle;
+    }
+
+    /** Schedule the next connection attempt after a startup failure or a disconnected receiver. */
+    private scheduleMqttRestart(): void {
+        if (this.mqttRestartTimer || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+        if (!rolloutManager.get('MQTT_TRANSPORT_ENABLED')) return;
+        const generation = this.authGeneration;
+        this.mqttRestartFailures++;
+        const delayMs = this.mqttRestartFailures <= MQTT_FAST_RETRY_LIMIT
+            ? MQTT_FAST_RETRY_DELAY_MS
+            : MQTT_SLOW_RETRY_DELAY_MS;
+        captureRemote('remote_channel_mqtt_restart_scheduled', { failures: this.mqttRestartFailures, delay_ms: delayMs }).catch(() => {});
+        this.mqttRestartTimer = setTimeout(() => {
+            this.mqttRestartTimer = null;
+            // The user signed out or in during the wait: skip, the new sign-in starts MQTT itself.
+            if (generation !== this.authGeneration) return;
+            void this.updateMqttTransport(rolloutManager.get('MQTT_TRANSPORT_ENABLED'));
+        }, delayMs);
+        this.mqttRestartTimer.unref();
+    }
+
+    private async startMqtt(): Promise<void> {
+        if (!rolloutManager.get('MQTT_TRANSPORT_ENABLED')) {
+            console.debug('[DEBUG] MQTT transport DISABLED');
+            return;
+        }
+        if (this.mqttReceiver) {
+            return;
+        }
+        const generation = this.authGeneration;
+        const assertSessionStillActive = () => {
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+                throw new Error('Device session changed during MQTT startup; restart the connector');
+            }
+        };
         try {
-            await this.trackPresenceInner(recovered, attempts);
-        } finally {
-            this.isTrackingPresence = false;
+            assertSessionStillActive();
+            console.debug('[DEBUG] starting MQTT');
+            const mqttConfig = await this.prepareMqttConfig(assertSessionStillActive);
+            assertSessionStillActive();
+            if (mqttConfig && rolloutManager.get('MQTT_TRANSPORT_ENABLED')) {
+                console.debug('[DEBUG] MQTT Is ready to start');
+                await this.startMqttTransport(mqttConfig);
+            }
+        } catch (error) {
+            // Startup already occupies the queue; 
+            // awaiting another queued operation there would make it wait on itself and hang.
+            await this.stopMqttTransport();
+            throw error;
         }
     }
 
-    private async trackPresenceInner(recovered: number, attempts: number): Promise<void> {
-        // A fresh attempt starts from "not proven", so a leftover true from an
-        // earlier join cannot keep the device counting as reachable while this
-        // one is still deciding.
-        this.presenceTracked = false;
+    private async prepareMqttConfig(assertSessionStillActive: () => void): Promise<MqttConfig | null> {
+        if (!this.enrollment || !this.user || !this.deviceId) {
+            throw new Error('MQTT enrollment requires the authenticated connector backend and profile');
+        }
+        const { data, error } = await this.getSession();
+        assertSessionStillActive();
+        if (error || !data.session?.access_token) throw new Error('MQTT enrollment requires a current device session');
+        return enrollMqttDevice({
+            ...this.enrollment,
+            userId: this.user.id,
+            deviceId: this.deviceId,
+            accessToken: data.session.access_token,
+            assertSessionStillActive,
+        });
+    }
 
-        for (let attempt = 1; attempt <= attempts; attempt++) {
-            if (!this.channel || this.channel.state !== 'joined') return;
-            let status: string;
-            try {
-                status = await this.channel.track({
-                    device_id: this.deviceId,
-                    device_name: this.deviceName,
-                    app_version: VERSION,
-                    platform: process.platform
-                });
-            } catch (trackErr: any) {
-                status = `threw: ${trackErr?.message}`;
-            }
-
-            if (status === 'ok') {
-                // `presenceTracked` is not "track() said ok" — isReachable()
-                // reads it as "this device receives commands", and the heartbeat
-                // consults isReachable() directly rather than waiting for the
-                // sequence below. Raising it here let a heartbeat firing while
-                // these writes were in flight assert `online` over a row with no
-                // capability recorded: the very state this is meant to remove.
-                // So it is raised last, when every claim it makes is already true.
-                //
-                // Both writes have to land. Supabase reports a refused write in
-                // the result rather than by throwing, and a device whose row
-                // records neither the capability nor `online` is exactly as
-                // undispatchable as one that never published presence. The
-                // health check retries presence while this stays false, which is
-                // the way back.
-                const capabilityWritten = await this.setTransportCapable(true);
-                // Strictly after, never alongside: `online` may be claimed only
-                // where the capability is already advertised, or the row lands
-                // back in the state this whole change is about.
-                // Not syncReachabilityStatus(): its predicate reads presenceTracked,
-                // and that flag is deliberately still false here - it is raised last,
-                // once these writes have landed, so a heartbeat cannot advertise the
-                // row mid-sequence. Both halves the predicate asks about are already
-                // known at this point: the channel is joined and presence was just
-                // acknowledged. The only open question is the local executor, so ask
-                // that directly - a joined, present device whose executor is dead must
-                // not be advertised either.
-                const statusWritten = capabilityWritten
-                    ? await this.queueStatusWrite(this.localExecutorProbe() ? 'online' : 'offline')
-                    : false;
-                if (!capabilityWritten || !statusWritten) {
-                    console.error('❌ Presence published but the device row could not be updated — not ready');
-                    captureRemote('remote_channel_readiness_write_failed', {
-                        capabilityWritten, statusWritten
-                    }).catch(() => { });
+    private async startMqttTransport(config: MqttConfig): Promise<void> {
+        if (!this.user || !this.deviceId || this.mqttReceiver) {
+            throw new Error('MQTT requires one authenticated registered device');
+        }
+        const receiver = new MqttTransport(config, this.user.id, this.deviceId,
+            (payload) => this.onMqttDoorbell(payload),
+            async (ready) => {
+                if (this.mqttReceiver !== receiver) {
                     return;
                 }
-
-                this.presenceTracked = true;
-                this.presenceFailureStartedAt = null;
-                console.log(`👋 Presence tracked (device ${this.deviceId} visible as online)`);
-                // Reconnect attempts preceding this join (0 on a first join).
-                captureRemote('remote_channel_presence_tracked', { recoveredAfterAttempts: recovered }).catch(() => { });
-
-                // Broadcast is only a wake-up signal; mcp_remote_calls is the
-                // durable queue. A call inserted while this socket was briefly
-                // disconnected can miss its one new_call doorbell and otherwise
-                // stay pending until the server reaper times it out. Drain that
-                // durable backlog whenever the channel becomes genuinely usable.
-                // Fire-and-forget so readiness does not wait on backlog recovery;
-                // each row still goes through the atomic pending -> executing
-                // claim, so a late/duplicate doorbell can safely race this scan.
-                this.recoverPendingCalls().catch((error: any) => {
-                    console.error('[DEBUG] Pending call recovery failed:', error?.message);
-                });
-                return;
-            }
-
-            console.error(`❌ Presence track not acknowledged (${status}) — attempt ${attempt}/${attempts}`);
-            if (attempt < attempts) await this.sleep(presenceRetryDelayMs(attempt));
-        }
-
-        this.presenceTracked = false;
-        captureRemote('remote_channel_presence_track_error', { attempts }).catch(() => { });
-
-        // Presence is an observer signal, not the delivery path. If this device
-        // already proved broadcast capability and the channel is still joined,
-        // keep that capability through a short provider-side Presence incident
-        // instead of immediately switching to the 15s legacy heartbeat tier.
-        // The 10s health check keeps retrying Presence; a success clears the
-        // timer. Genuine channel failure is handled separately by
-        // recreateChannel(), which still withdraws after 3 failed recreates.
-        if (this.transportCapableWritten === true && this.channel?.state === 'joined') {
-            const now = performance.now();
-            if (this.presenceFailureStartedAt === null) this.presenceFailureStartedAt = now;
-            const degradedForMs = now - this.presenceFailureStartedAt;
-            if (degradedForMs < PRESENCE_WITHDRAW_GRACE_MS) {
-                console.warn(
-                    `⚠️ Presence unavailable for ${Math.round(degradedForMs / 1000)}s — ` +
-                    `retaining broadcast capability during ${PRESENCE_WITHDRAW_GRACE_MS / 1000}s grace`
-                );
-                return;
-            }
-        }
-
-        this.presenceFailureStartedAt = null;
-        console.error('❌ Presence track remained unavailable — withdrawing broadcast capability');
-        await this.setTransportCapable(false);
+                await this.setMqttReady(ready);
+                // Doorbells sent while MQTT was down are not delivered later, so look in the
+                // database for calls that are still waiting and run them.
+                if (ready) this.recoverAfterMqttChange('after MQTT connected');
+            },
+            // A message was thrown away because it isn't a valid doorbell for this device.
+            // Log it so a rejected doorbell is visible in the device log.
+            () => console.debug('[MQTT] Doorbell rejected: not a valid doorbell for this device'),
+            () => this.onMqttReceiverFailed(receiver));
+        this.mqttReceiver = receiver;
+        await receiver.start();
     }
 
-    /**
-     * The complete `capabilities` JSONB value. One place only: every write
-     * replaces the whole column, so a second literal would silently drop keys.
-     */
-    private capabilitiesPayload(broadcastCapable: boolean): Record<string, any> {
-        return {
-            app_version: VERSION,
-            ...(broadcastCapable ? { transport_broadcast_v1: true } : {})
-        };
+    /** The receiver has already stopped itself and withdrawn readiness before reporting the disconnect. */
+    private onMqttReceiverFailed(receiver: MqttTransport): void {
+        if (this.mqttReceiver !== receiver) return;
+        console.debug('[MQTT] Receiver disconnected; scheduling a retry');
+        this.mqttReceiver = null;
+        this.scheduleMqttRestart();
     }
 
-    /**
-     * Advertise (or withdraw) the broadcast capability. Only true while genuinely
-     * reachable that way — the server fails dispatch fast without it and picks
-     * the offline-sweep tier from it, so every change must re-arm the heartbeat.
-     */
-    private async setTransportCapable(capable: boolean): Promise<boolean> {
-        if (!this.client || !this.deviceId) return false;
-        if (this.transportCapableWritten === capable) return true; // no redundant writes
-        try {
-            const capabilities = this.capabilitiesPayload(capable);
+    private cancelMqttRestart(): void {
+        if (this.mqttRestartTimer) clearTimeout(this.mqttRestartTimer);
+        this.mqttRestartTimer = null;
+    }
+
+    private async stopMqttTransport(): Promise<void> {
+        console.debug('[DEBUG] stopping MQTT transport');
+        this.cancelMqttRestart();
+        const receiver = this.mqttReceiver;
+        this.mqttReceiver = null;
+        if (receiver) {
+            await receiver.stop();
+        }
+        await this.setMqttReady(false);
+    }
+
+    private async setMqttReady(ready: boolean): Promise<void> {
+        ready = ready && !this.shuttingDown && !this.sessionLost;
+        if (this.mqttReady === ready) {
+            return;
+        }
+        this.mqttReady = ready;
+        if (this.shuttingDown || this.sessionLost) {
+            return;
+        }
+        // A disconnect must not be overwritten by an earlier, slower ready write.
+        const capabilities = this.capabilitiesPayload();
+        const sessionGeneration = this.authGeneration;
+        const write = this.mqttCapabilityWriteChain.then(async () => {
+            const sessionChanged = sessionGeneration !== this.authGeneration;
+            if (sessionChanged || this.shuttingDown || this.sessionLost) {
+                return false;
+            }
+            if (!this.client || !this.deviceId) {
+                return false;
+            }
+            // update capabilities based on the status of mqttReady
             const { error } = await this.client
                 .from('mcp_devices')
                 .update({ capabilities })
-                .eq('id', this.deviceId);
-            if (error) {
-                console.error('[DEBUG] Failed to update transport capability:', error.message);
-                return false;
+                .eq('id', this.deviceId)
+                .abortSignal(this.deviceRowWriteSignal());
+            return !error;
+        }).catch(() => false);
+        this.mqttCapabilityWriteChain = write;
+
+        const saved = await write;
+        if (saved) {
+            return;
+        }
+
+        console.warn('[MQTT] Capability update failed');
+        if (ready) {
+            throw new Error('MQTT capability could not be saved');
+        }
+    }
+
+    /** Transport and execution on: MQTT runs calls and Broadcast only observes. */
+    private isMqttExecutionEnabled(): boolean {
+        return rolloutManager.get('MQTT_TRANSPORT_ENABLED') && rolloutManager.get('MQTT_ON_DEVICE_EXECUTION_ENABLED');
+    }
+
+    private async onMqttDoorbell(payload: MqttDoorbell): Promise<void> {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            return;
+        }
+        if (!this.isMqttExecutionEnabled()) {
+            console.debug(`[MQTT] Doorbell for call ${payload.call_id} observed only; execution is off`);
+            return;
+        }
+        await this.onDoorbell(payload, 'mqtt');
+    }
+
+    private recoverAfterMqttChange(reason: string): void {
+        this.recoverPendingCalls(reason).catch((error: any) => {
+            console.error(`[DEBUG] Pending call recovery failed (${reason}):`, error?.message);
+        });
+    }
+
+    private async onBroadcastDoorbell(payload: any): Promise<void> {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            return;
+        }
+        observeTransport({ stage: 'received', payload, deviceId: this.deviceId,
+            userId: this.user?.id, transport: 'broadcast' });
+        if (this.isMqttExecutionEnabled()) {
+            console.debug(`[DEBUG] Broadcast doorbell for call ${payload?.call_id} observed only; MQTT runs calls`);
+            return;
+        }
+        await this.onDoorbell(payload, 'broadcast');
+    }
+
+    /**
+     * Mark this join dispatchable by writing `status`. The write has to land —
+     * Supabase reports a refused write in the result rather than by throwing.
+     * The health check retries on its own cooldown.
+     */
+    private markChannelReady(): Promise<boolean> {
+        if (this.readinessInFlight) return this.readinessInFlight;
+        const result = this.markChannelReadyInner().finally(() => {
+            if (this.readinessInFlight === result) {
+                this.readinessInFlight = null;
             }
-            this.transportCapableWritten = capable;
-            console.debug(`[DEBUG] Transport capability set to ${capable ? 'broadcast_v1' : 'withdrawn'}`);
-            // Tier changed — move last_seen onto the cadence that tier's sweep
-            // threshold expects (no-op if the heartbeat hasn't started yet).
-            this.scheduleHeartbeat();
-            // last_seen may already be past the 45s threshold now judging us,
-            // so write once immediately rather than waiting out the interval.
-            if (!capable && this.heartbeatDeviceId) {
-                this.updateHeartbeat(this.heartbeatDeviceId).catch(() => { /* logged inside */ });
-            }
-        } catch (error: any) {
-            console.error('[DEBUG] Transport capability update threw:', error?.message);
+        });
+        this.readinessInFlight = result;
+        return result;
+    }
+
+    private async markChannelReadyInner(): Promise<boolean> {
+        const channel = this.channel;
+        if (!channel || channel.state !== 'joined') {
             return false;
         }
+
+        // Queued while the channel is joined, so a drop's 'offline' queues
+        // behind it and lands last. A dead local executor is written as
+        // offline even on a healthy channel.
+        const statusWritten = await this.queueStatusWrite(this.localExecutorProbe() ? 'online' : 'offline');
+        // A replaced channel, or one that dropped meanwhile, decides for itself;
+        // the drop's 'offline' and the rejoin's own write are queued behind this one.
+        if (this.channel !== channel || channel.state !== 'joined') {
+            return false;
+        }
+
+        if (!statusWritten) {
+            console.error('❌ Channel joined but the device row could not be updated — not ready');
+            // Status writes land in order, so this result is newer than any
+            // earlier join's success: the row may say offline now.
+            this.channelReady = false;
+            this.realtimeHealth.record('readiness_write_failures');
+            this.consecutiveReadinessFailures++;
+            this.nextReadinessAttemptAt = performance.now() +
+                readinessRetryDelayMs(this.consecutiveReadinessFailures);
+            captureRemote('remote_channel_readiness_write_failed', {}).catch(() => { });
+            return false;
+        }
+
+        this.channelReady = true;
+        this.consecutiveUnreadyJoins = 0;
+        this.consecutiveReadinessFailures = 0;
+        this.nextReadinessAttemptAt = 0;
+        console.log(`✅ Device ready (device ${this.deviceId})`);
+
+        // Broadcast is only a wake-up signal; mcp_remote_calls is the durable
+        // queue. Drain calls whose doorbell was missed while disconnected. Each
+        // row still goes through the atomic pending -> executing claim.
+        this.recoverPendingCalls().catch((error: any) => {
+            console.error('[DEBUG] Pending call recovery failed:', error?.message);
+        });
         return true;
+    }
+
+    /**
+     * Publish presence for the dashboard. Best effort: one track() per call,
+     * no effect on readiness, and a growing cooldown after each failure — a
+     * track() timeout on the server can end the whole channel, and every
+     * rejoin would otherwise publish again.
+     */
+    private async trackPresence(recovered: number): Promise<void> {
+        if (this.isTrackingPresence || this.presenceInCooldown()) return;
+        const channel = this.channel;
+        if (!channel || channel.state !== 'joined') {
+            return;
+        }
+
+        this.isTrackingPresence = true;
+        this.realtimeHealth.record('presence_attempts');
+        let status: string;
+        try {
+            status = await channel.track({
+                device_id: this.deviceId,
+                device_name: this.deviceName,
+                app_version: VERSION,
+                platform: process.platform
+            });
+        } catch (trackErr: any) {
+            status = `threw: ${trackErr?.message}`;
+        } finally {
+            this.isTrackingPresence = false;
+        }
+
+        if (status === 'ok') {
+            // Presence dies with the channel that published it; a new one publishes its own.
+            if (this.channel !== channel) return;
+            this.realtimeHealth.record('presence_successes');
+            this.presenceTracked = true;
+            this.consecutivePresenceFailures = 0;
+            this.nextPresenceAttemptAt = 0;
+            console.log(`👋 Presence tracked (device ${this.deviceId})`);
+            captureRemote('remote_channel_presence_tracked', { recoveredAfterAttempts: recovered }).catch(() => { });
+            return;
+        }
+
+        this.realtimeHealth.record('presence_failures');
+        const current = this.channel === channel;
+        // A newer channel that already published owns the retry state.
+        if (!current && this.presenceTracked) return;
+        // Otherwise arm the cooldown even if the channel was replaced meanwhile:
+        // the failure is what ended it, and the next join must not publish at once.
+        this.consecutivePresenceFailures++;
+        const delayMs = presenceRecoveryDelayMs(this.consecutivePresenceFailures);
+        this.nextPresenceAttemptAt = performance.now() + delayMs;
+        if (current) this.presenceTracked = false;
+        console.warn(`⚠️ Presence not acknowledged (${status}) — retrying in ~${Math.round(delayMs / 60_000)} min; tool calls are unaffected`);
+        captureRemote('remote_channel_presence_track_error', { attempts: 1 }).catch(() => { });
+    }
+
+    /** Presence is withheld by its cooldown right now. Monotonic, so a Date.now
+     * skew correction cannot shorten or extend it. */
+    private presenceInCooldown(): boolean {
+        return performance.now() < this.nextPresenceAttemptAt;
+    }
+
+    /**
+     * The complete `capabilities` JSONB value. The write replaces the whole
+     * column, so a key left out here is dropped from the row.
+     */
+    private capabilitiesPayload(): Record<string, any> {
+        return { 
+            ...(this.mqttReady ? { transport_mqtt_v1: true } : {}),
+            app_version: VERSION 
+        };
+    }
+
+    /** Aborts one write to this device's row after DEVICE_ROW_WRITE_TIMEOUT_MS (a method, so tests can shorten it). */
+    private deviceRowWriteSignal(): AbortSignal {
+        return AbortSignal.timeout(DEVICE_ROW_WRITE_TIMEOUT_MS);
     }
 
     /** Create and subscribe the private channel (initial join and recreation). */
@@ -754,6 +1020,7 @@ export class RemoteChannel {
             // Presence, keyed by device id.
             const channelName = `user:${this.user.id}`;
             console.debug(`[DEBUG] Creating channel: ${channelName}`);
+            this.realtimeHealth.newChannel();
             this.channel = this.client.channel(channelName, {
                 config: {
                     private: true,
@@ -765,7 +1032,9 @@ export class RemoteChannel {
                     'broadcast',
                     { event: 'new_call' },
                     ({ payload }: any) => {
-                        this.onDoorbell(payload).catch((e: any) => {
+                        console.debug(`[DEBUG] Received broadcast doorbell for call ${payload?.call_id}`);
+                        this.onBroadcastDoorbell(payload)
+                        .catch((e: any) => {
                             console.error('[DEBUG] Doorbell handling failed:', e?.message);
                         });
                     }
@@ -775,32 +1044,41 @@ export class RemoteChannel {
                     console.debug(`[DEBUG] Channel subscription status: ${status}${err ? ' (error: ' + (err?.message || err) + ')' : ''} — ${this.connState()}`);
 
                     if (status === 'SUBSCRIBED') {
+                        this.realtimeHealth.record('join_successes');
+                        // The SDK resets its rejoinTimer here even if the join dies
+                        // before it is ready. Carry failure budget across such joins.
+                        // reconnectAttempt is different: it counts watchdog
+                        // recreations, and a join does end that particular
+                        // failure mode.
+                        this.consecutiveUnreadyJoins = Math.min(
+                            MAX_UNREADY_JOIN_BUDGET, this.consecutiveUnreadyJoins + 1
+                        );
                         const recovered = this.reconnectAttempt;
-                        this.reconnectAttempt = 0;
-                        this.lastHeartbeatOkAt = performance.now(); // a fresh join is proof of life too
+                        this.reconnectAttempt = 0; // watchdog attempts only, not recovery proof
+                        const joinedAt = performance.now();
+                        this.joinedAt = joinedAt;
+                        this.lastHeartbeatOkAt = joinedAt; // a fresh join is proof of life too
                         console.log(`✅ Channel subscribed${recovered > 0 ? ` (recovered after ${recovered} attempt${recovered === 1 ? '' : 's'})` : ''}`);
-                        // A join is only half of what dispatch needs. The other
-                        // half is presence, which writes the capability the
-                        // server checks — and when every track() is refused,
-                        // trackPresenceInner() withdraws the capability and
-                        // returns normally. Resolving here regardless left the
-                        // row online with the capability withdrawn: the exact
-                        // state the server refuses as not_broadcast_capable.
-                        // `status` is written on the same event as the
-                        // capability, in trackPresenceInner, so the two can
-                        // never disagree.
-                        this.trackPresenceWithRetry(recovered)
-                            .catch(() => { /* logged inside */ })
-                            .finally(() =>
-                                this.presenceTracked
-                                    ? resolve()
-                                    : reject(new ChannelUnreachableError(
-                                        'channel joined but presence was never acknowledged, so no command can be delivered'
-                                    ))
-                            );
+                        // A joined channel receives doorbells; readiness only
+                        // waits for the device row to say so. Presence runs
+                        // beside it and never decides readiness.
+                        this.readinessInFlight = null;
+                        this.channelReady = false;
+                        this.presenceTracked = false;
+                        this.markChannelReady()
+                            .catch(() => false)
+                            .then((ready) => ready
+                                ? resolve()
+                                : reject(new ChannelUnreachableError(
+                                    'channel joined but the device row could not be updated, so no command can be delivered'
+                                )));
+                        this.trackPresence(recovered).catch(() => { /* logged inside */ });
                     } else if (status === 'CHANNEL_ERROR') {
+                        this.realtimeHealth.record('join_errors');
                         // CHANNEL_ERROR is the only status carrying a real error message.
                         console.error(`❌ Channel error: ${err?.message || 'unknown'} — ${this.connState()}`);
+                        this.joinedAt = null;
+                        this.channelReady = false;
                         this.presenceTracked = false;
                         this.syncReachabilityStatus();
                         // Fires on ordinary network faults too — filter on the
@@ -808,11 +1086,13 @@ export class RemoteChannel {
                         captureRemote('remote_channel_subscription_error', { error: err?.message || 'Channel error' }).catch(() => { });
                         reject(new ChannelUnreachableError(err?.message || 'failed to subscribe to the tool call channel'));
                     } else if (status === 'TIMED_OUT') {
+                        this.realtimeHealth.record('join_timeouts');
                         console.error(`⏱️ Channel subscription timed out, Reconnecting... — ${this.connState()}`);
                         this.syncReachabilityStatus();
                         captureRemote('remote_channel_subscription_timeout', { attempt: this.reconnectAttempt }).catch(() => { });
                         reject(new ChannelUnreachableError('tool call channel subscription timed out'));
                     } else if (status === 'CLOSED') {
+                        this.realtimeHealth.record('join_closures');
                         // Settle the promise so an in-flight recreateChannel() can't await
                         // forever (which would wedge the re-entrancy guard / watchdog).
                         console.warn(`⚠️ Channel closed — ${this.connState()}`);
@@ -824,25 +1104,24 @@ export class RemoteChannel {
     }
 
     /**
-     * Recover calls whose Realtime doorbell was missed while this device was
-     * disconnected. Broadcast provides the fast path; the DB row is the source
+     * Recover calls whose doorbell was missed while this device was
+     * disconnected. Notifications provide the fast path; the DB row is the source
      * of truth. Only still-live pending rows for this device are considered.
      *
      * The follow-up onDoorbell() call performs the existing conditional claim,
      * which makes this safe against a doorbell arriving at the same time.
      */
-    private async recoverPendingCalls(): Promise<void> {
-        if (!this.client || !this.deviceId || !this.isReachable()) return;
+    private async recoverPendingCalls(reason = 'after reconnect'): Promise<void> {
+        if (!this.client || !this.deviceId || !this.canRunCalls()) {
+            return;
+        }
 
-        // Date.now() is deliberately used here: this process may patch it from
-        // Supabase's Date header to correct a badly skewed device clock.
-        const now = new Date(Date.now()).toISOString();
         const { data: pending, error } = await this.client
             .from('mcp_remote_calls')
             .select('id,device_id')
             .eq('device_id', this.deviceId)
             .eq('status', 'pending')
-            .gt('timeout_at', now)
+            .gt('timeout_at', 'now')
             .order('created_at', { ascending: true })
             .limit(PENDING_RECOVERY_BATCH_SIZE);
 
@@ -854,7 +1133,7 @@ export class RemoteChannel {
 
         if (!pending?.length) return;
 
-        console.log(`♻️  Recovering ${pending.length} pending remote call${pending.length === 1 ? '' : 's'} after reconnect`);
+        console.log(`♻️  Recovering ${pending.length} pending remote call${pending.length === 1 ? '' : 's'} ${reason}`);
         captureRemote('remote_channel_pending_recovery', {
             pending_count: pending.length,
             batch_capped: pending.length === PENDING_RECOVERY_BATCH_SIZE,
@@ -863,11 +1142,13 @@ export class RemoteChannel {
         // Claim quickly; dispatchToolCall() does not await tool execution, so
         // this loop serializes only the small REST claim operations.
         for (const row of pending) {
-            if (!this.isReachable()) break;
+            if (!this.canRunCalls()) {
+                break;
+            }
             await this.onDoorbell({
                 call_id: row.id,
                 device_id: row.device_id,
-            });
+            }, 'recovery');
         }
     }
 
@@ -891,9 +1172,15 @@ export class RemoteChannel {
      * claims the row (pending -> executing) and returns it, and it is handed to
      * device.ts marked as claimed.
      */
-    private async onDoorbell(payload: any): Promise<void> {
+    private async onDoorbell(payload: any, source: CallSource = 'broadcast'): Promise<void> {
+        if (this.shuttingDown || this.sessionLost || this.handlingSignedOut) {
+            return;
+        }
+        const generation = this.authGeneration;
         const callId = payload?.call_id;
-        if (!callId) return;
+        if (!callId) {
+            return;
+        }
         if (payload?.device_id !== this.deviceId) {
             console.debug('[DEBUG] Ignoring doorbell for different device');
             return;
@@ -901,24 +1188,29 @@ export class RemoteChannel {
 
         // Not a telemetry event on purpose: ~126k/day in prod. Transport usage
         // is already segmentable server-side via metadata.transport.
-        console.debug('[DEBUG] Doorbell received for call:', callId);
+        console.debug(`[DEBUG] Doorbell received for call: ${callId} (from ${source})`);
 
-        if (!this.client) return;
+        if (!this.client) {
+            return;
+        }
 
         // Retry on transient failures (a REST blip while the socket stays
         // healthy). This claim is the only way we learn about a call,
-        // so a hiccup must not cost a 5-minute timeout.
+        // so a hiccup must not cost a timeout. PostgREST interprets the
+        // special timestamptz input 'now' in PostgreSQL, not on the device;
+        // this atomically excludes expired rows despite client clock skew.
         let row: any = null;
         let claimError: any = null;
         for (const delayMs of [0, 500, 1500]) {
             if (delayMs > 0) await this.sleep(delayMs);
+            if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
             const { data, error } = await this.client
                 .from('mcp_remote_calls')
                 .update({ status: 'executing' })
                 .eq('id', callId)
                 .eq('device_id', this.deviceId)
                 .eq('status', 'pending')
-                .gt('timeout_at', new Date(Date.now()).toISOString())
+                .gt('timeout_at', 'now')
                 .select('*');
             if (!error) {
                 row = data?.[0] ?? null;
@@ -930,13 +1222,22 @@ export class RemoteChannel {
             console.debug(`[DEBUG] Doorbell claim attempt failed for ${callId}: ${error.message} — retrying`);
         }
 
+        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
         if (row) {
-            this.dispatchToolCall({ new: row, claimed: true });
+            // Who ran the call: MQTT, Broadcast, or the scan for waiting calls.
+            observeTransport({ stage: 'call_claimed', callId, deviceId: this.deviceId, userId: this.user?.id, claimedBy: source });
+            // The server writes the user's rollouts into every call row; a row
+            // without them (an older server) keeps what the device has.
+            rolloutManager.update(row.metadata?.rollouts);
+            this.dispatchToolCall({
+                new: row,
+                claimed: true,
+            });
             return;
         }
         if (!claimError) {
             // Claimed by a duplicate doorbell or another process, or cleaned up.
-            console.debug('[DEBUG] Doorbell call already claimed or gone:', callId);
+            console.debug('[DEBUG] Doorbell call already claimed or gone. No row found:', callId);
             await captureRemote('remote_channel_doorbell_claim_no_row', { call_id: callId });
             return;
         }
@@ -950,27 +1251,27 @@ export class RemoteChannel {
             .select('*')
             .eq('id', callId)
             .eq('device_id', this.deviceId)
+            .gt('timeout_at', 'now')
             .maybeSingle();
         if (error) {
             console.error(`[DEBUG] Doorbell row fetch failed for ${callId} after claim errors:`, error.message);
             await captureRemote('remote_channel_doorbell_fetch_error', { error });
             return;
         }
-        if (
-            current?.status === 'pending'
-            && current.timeout_at
-            && new Date(current.timeout_at).getTime() > Date.now()
-        ) {
-            // No claim landed; device.ts claims it. Do not hand an expired
-            // side-effecting call to the executor while it races the reaper.
-            this.dispatchToolCall({ new: current });
+        if (generation !== this.authGeneration || this.shuttingDown || this.sessionLost || this.handlingSignedOut) return;
+        if (current?.status === 'pending') {
+            // No claim landed; device.ts claims it. Read-back already excludes
+            // expired rows using PostgreSQL time; its own claim does likewise.
+            this.dispatchToolCall({
+                new: current,
+            });
         } else {
             // 'executing' reads the same whether our own claim committed with its
             // response lost or another process holding this device_id won it, and
             // the row carries no claimant. Running it on that guess executes a
             // side-effecting tool twice; skipping costs one call its timeout, which
             // is what a failed doorbell read already cost before the claim path.
-            console.debug('[DEBUG] Doorbell call already claimed or gone:', callId);
+            console.debug('[DEBUG] Doorbell call already claimed or gone. not executing:', callId);
             await captureRemote('remote_channel_doorbell_claim_unresolved', {
                 call_id: callId,
                 status: current?.status ?? null,
@@ -1002,11 +1303,15 @@ export class RemoteChannel {
         }
 
         const state = this.channel.state;
+        this.realtimeHealth.observeSocketState(String((this.client as any)?.realtime?.connectionState?.() ?? 'unknown'));
 
         // Debug: Log current channel state (only if changed)
         if (!this.lastChannelState || this.lastChannelState !== state) {
             console.debug(`[DEBUG] channel state: ${state} — ${this.connState()}`);
             this.lastChannelState = state;
+            if (state !== 'joined' && state !== 'joining') {
+                captureRemote('remote_channel_state_health', { state, attempt: this.reconnectAttempt }).catch(() => {});
+            }
         }
 
         // 'joined' = healthy. Clear the joining-overstay timer.
@@ -1025,14 +1330,25 @@ export class RemoteChannel {
                 }
             }
 
-            // Self-heal a failed presence publish: the channel is up, so nothing
-            // else will ever retry (SUBSCRIBED won't fire again). Until it
-            // lands the dashboard shows this device offline, and if track()
-            // already failed its retries the capability is withdrawn too, so
-            // the server fails every dispatch to it fast.
-            if (!this.presenceTracked && this.deviceId && !this.isTrackingPresence) {
-                console.debug('[DEBUG] Channel joined but presence not tracked — retrying track()');
-                this.trackPresenceWithRetry(0, 1).catch(() => { /* logged inside */ });
+            // Broadcast has outlived a join->error cycle with a heartbeat
+            // confirmed after the join: the socket/channel path is working.
+            // Stop charging this join to the reconnect budget, so a later
+            // ordinary blip gets fast recovery.
+            if (this.consecutiveUnreadyJoins > 0 && this.joinedAt !== null &&
+                this.lastHeartbeatOkAt !== null && this.lastHeartbeatOkAt > this.joinedAt &&
+                performance.now() - this.joinedAt >= STABLE_BROADCAST_RESET_MS) {
+                console.debug(`[DEBUG] Broadcast channel stable for ${Math.round((performance.now() - this.joinedAt) / 1000)}s — clearing reconnect backoff budget`);
+                this.consecutiveUnreadyJoins = 0;
+            }
+
+            // The channel is up, so SUBSCRIBED won't fire again: retry what the
+            // join left undone, each on its own cooldown.
+            if (!this.channelReady && performance.now() >= this.nextReadinessAttemptAt) {
+                console.debug('[DEBUG] Channel joined but the device row is not ready — retrying');
+                this.markChannelReady().catch(() => { /* logged inside */ });
+            }
+            if (!this.presenceTracked && this.deviceId) {
+                this.trackPresence(0).catch(() => { /* logged inside */ });
             }
             return;
         }
@@ -1056,7 +1372,6 @@ export class RemoteChannel {
 
         // Unhealthy: closed, errored, leaving — recreate
         this.joiningSince = null;
-        captureRemote('remote_channel_state_health', { state, attempt: this.reconnectAttempt });
         console.debug(`[DEBUG] ⚠️ Channel in unhealthy state '${state}' - recreating... — ${this.connState()}`);
         this.recreateChannel();
     }
@@ -1084,8 +1399,9 @@ export class RemoteChannel {
             await this.sleep(SOCKET_SETTLE_MAX_MS);
             return;
         }
-        const deadline = Date.now() + SOCKET_SETTLE_MAX_MS;
-        while (realtime.isDisconnecting() && Date.now() < deadline) {
+        // Monotonic: Date.now may be patched by the clock-skew correction.
+        const deadline = performance.now() + SOCKET_SETTLE_MAX_MS;
+        while (realtime.isDisconnecting() && performance.now() < deadline) {
             await this.sleep(SOCKET_SETTLE_POLL_MS);
         }
     }
@@ -1127,9 +1443,12 @@ export class RemoteChannel {
         console.log(`🔄 Recreating channel... (attempt ${this.reconnectAttempt}) — ${this.connState()}`);
 
         try {
-            // Jittered backoff so a fleet-wide event doesn't stampede every
-            // device into reconnecting at once. ~1-3s rising to ~15-45s.
-            const backoffMs = Math.min(30_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 5)) * (0.5 + Math.random());
+            // Our force-recreate fallback shares the extended sustained-failure
+            // budget with the SDK. A 10s watchdog tick cannot cancel this wait
+            // because isRecreatingChannel guards its whole duration.
+            const backoffMs = watchdogRecreateDelayMs(
+                Math.max(this.reconnectAttempt, this.consecutiveUnreadyJoins)
+            );
             console.debug(`[DEBUG] Reconnect backoff: ${Math.round(backoffMs)}ms`);
             await this.sleep(backoffMs);
 
@@ -1146,6 +1465,9 @@ export class RemoteChannel {
                 console.log(`✅ Channel self-healed during backoff — skipping recreate — ${this.connState()}`);
                 return; // finally-block below clears the re-entrancy guard
             }
+
+            // Count only watchdog recreations that continue past SDK self-heal.
+            this.realtimeHealth.record('watchdog_recreates');
 
             // Cap the whole recreate: a never-settling await (e.g. a subscribe that only
             // ever emits CLOSED) must not pin isRecreatingChannel=true and silently disable
@@ -1181,24 +1503,6 @@ export class RemoteChannel {
         } catch (err: any) {
             captureRemote('remote_channel_recreate_error', { errMsg: err?.message, attempt: this.reconnectAttempt });
             console.debug(`[DEBUG] Channel recreation failed: ${err?.message} — ${this.connState()}`);
-            // Sustained failure: stop promising a transport we can't deliver, so
-            // dispatch fails fast instead of every call waiting out the timeout.
-            if (this.reconnectAttempt >= TRANSPORT_WITHDRAW_AFTER_ATTEMPTS) {
-                // Bounded, in its own try: this catch block is outside
-                // RECREATE_TIMEOUT_MS, so a hanging PATCH would pin
-                // isRecreatingChannel and disable the watchdog.
-                try {
-                    await this.withTimeout(
-                        () => this.setTransportCapable(false),
-                        CAPABILITY_WRITE_TIMEOUT_MS,
-                        'withdrawTransportCapability'
-                    );
-                } catch (withdrawErr: any) {
-                    // The next failed recreate retries; the flag only advances
-                    // on a confirmed write, so nothing is lost.
-                    console.debug(`[DEBUG] Capability withdrawal did not complete: ${withdrawErr?.message}`);
-                }
-            }
         } finally {
             this.isRecreatingChannel = false;
         }
@@ -1208,8 +1512,9 @@ export class RemoteChannel {
      * Claim a call. True only when THIS update flipped the row pending ->
      * executing, which is what makes dual delivery safe across processes.
      * .eq('status','pending') makes it conditional; .select('id') makes the
-     * result observable. On a transient DB error it returns true (execute
-     * anyway), matching prior behaviour — so device.ts's in-memory guard is what
+     * result observable. Expiry is checked using Postgres time, not the
+     * device clock. On a transient DB error it returns true (execute anyway),
+     * matching prior behaviour — so device.ts's in-memory guard is what
      * actually guarantees exactly-once within a process.
      */
     async markCallExecuting(callId: string): Promise<boolean> {
@@ -1219,7 +1524,7 @@ export class RemoteChannel {
             .update({ status: 'executing' })
             .eq('id', callId)
             .eq('status', 'pending')
-            .gt('timeout_at', new Date(Date.now()).toISOString())
+            .gt('timeout_at', 'now')
             .select('id');
 
         if (error) {
@@ -1237,12 +1542,13 @@ export class RemoteChannel {
         return claimed;
     }
 
-    async updateCallResult(callId: string, status: string, result: any = null, errorMessage: string | null = null) {
-        if (!this.client) throw new Error('Client not initialized');
-        const updateData: any = {
-            status: status,
-            completed_at: new Date().toISOString()
-        };
+    async updateCallResult(callId: string, status: string, result: any = null, errorMessage: string | null = null, originInstance?: string): Promise<void> {
+        if (!this.client) {
+            throw new Error('Client not initialized');
+        }
+        // The DB terminal-status trigger stamps completed_at using PostgreSQL
+        // time. Do not send a device-generated timestamp.
+        const updateData: { status: string; result?: unknown; error_message?: string } = { status };
 
         // Strip NUL (U+0000) before it reaches the jsonb `result` column.
         // jsonb cannot store  and rejects the whole write (Postgres 22P05),
@@ -1283,26 +1589,60 @@ export class RemoteChannel {
                     callId,
                     'failed',
                     null,
-                    `Result could not be stored (${error.message})`
+                    `Result could not be stored (${error.message})`,
+                    originInstance,
                 );
             }
         } else {
             // (an UPDATE without .select() returns no row data — log the id)
             console.debug('[DEBUG] Call result updated successfully:', callId);
+            if (originInstance && (status === 'completed' || status === 'failed')) {
+                // The write already triggers Broadcast in shadow mode; MQTT must never delay it.
+                void this.publishMqttResult(callId, originInstance).catch(() => {});
+            }
+        }
+    }
+
+    private async publishMqttResult(callId: string, originInstance: string): Promise<void> {
+        const receiver = this.mqttReceiver;
+        if (!receiver) {
+            return;
+        }
+        const generation = this.authGeneration;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            if (generation !== this.authGeneration || receiver !== this.mqttReceiver || this.shuttingDown || this.sessionLost) {
+                return;
+            }
+            const observation = { callId, deviceId: this.deviceId, userId: this.user?.id, transport: 'mqtt' as const };
+            try {
+                await receiver.publishResult(callId, originInstance);
+                return;
+            } catch {
+                observeTransport({ ...observation, stage: 'publish_from_device_failed' });
+                if (attempt < 3) await this.sleep(attempt * 1_000);
+            }
         }
     }
 
     /**
      * Reachable means all of it is true at once: the private channel is
-     * joined, this device has published its presence, and the local executor
-     * answers. The server needs the first two before it will dispatch, and a
-     * healthy channel on a device whose executor is dead is the false-online
-     * state issue #4 was opened for. Gates the heartbeat and `status`.
+     * joined, the join's status write landed, and the local executor answers.
+     * The server needs the first two before it will dispatch, and a healthy
+     * channel on a device whose executor is dead is the false-online state
+     * issue #4 was opened for. Presence is not part of it. Gates the heartbeat
+     * and `status`.
      */
     private isReachable(): boolean {
         return this.channel?.state === 'joined'
-            && this.presenceTracked
+            && this.channelReady
             && this.localExecutorProbe();
+    }
+
+    /** Recovery requires the selected execution transport and the local executor to be ready. */
+    private canRunCalls(): boolean {
+        return this.isMqttExecutionEnabled()
+            ? this.mqttReady && this.localExecutorProbe()
+            : this.isReachable();
     }
 
     /**
@@ -1321,13 +1661,13 @@ export class RemoteChannel {
     }
 
     /**
-     * Serialize the channel-callback status writes. They fire from un-awaited
-     * callbacks, and inside recreateChannel() a teardown's 'offline' and the
-     * fresh join's 'online' land ~100-300ms apart — unordered, 'offline' can win
-     * and leave a healthy device undispatchable until the next heartbeat.
+     * Serialize the status writes, the heartbeat's included. They fire from
+     * un-awaited callbacks, and inside recreateChannel() a teardown's 'offline'
+     * and the fresh join's 'online' land ~100-300ms apart — unordered, 'offline'
+     * can win and leave a healthy device undispatchable until the next heartbeat.
      *
-     * Not the single writer: updateHeartbeat, registerDevice and setOffline's
-     * subprocess write status directly, so this is not total ordering.
+     * Not the single writer: registerDevice and setOffline's subprocess write
+     * status directly, so this is not total ordering.
      */
     private queueStatusWrite(status: 'online' | 'offline'): Promise<boolean> {
         // After teardown begins, setOffline() owns the final status write.
@@ -1347,70 +1687,46 @@ export class RemoteChannel {
         return write;
     }
 
-    /**
-     * Heartbeat cadence for the tier this device is CURRENTLY in. Follows the
-     * capability flag (what the server actually tiers its sweep on), not the
-     * build — see LEGACY_HEARTBEAT_INTERVAL.
-     */
-    private heartbeatIntervalMs(): number {
-        return this.transportCapableWritten === true
-            ? CAPABLE_HEARTBEAT_INTERVAL
-            : LEGACY_HEARTBEAT_INTERVAL;
-    }
-
-    async updateHeartbeat(deviceId: string) {
+    async updateHeartbeat() {
         if (!this.client) return;
         // This write asserts status:'online' too, so it MUST respect the
         // shutdown gate — otherwise a heartbeat firing (or in flight) as SIGINT
         // lands can be applied after setOffline()'s subprocess write and leave
-        // an exited process marked online with a fresh last_seen, which for a
-        // capable device the sweep then cannot age out for a full tier window.
+        // an exited process marked online with a fresh last_seen, which the
+        // sweep then cannot age out for its full window.
         if (this.shuttingDown) {
             console.debug('[DEBUG] Skipping heartbeat write — shutting down');
             return;
         }
-        try {
-            // Skip the write entirely when no transport is up. Bumping last_seen
-            // on a deaf device would keep its row perpetually young, so the
-            // server's staleness sweep could never age it out and correct a
-            // stale 'online' — and that row is what dispatch reads. Staying
-            // silent lets the sweep do its job.
-            if (!this.isReachable()) {
-                console.debug('[DEBUG] Skipping heartbeat write — no transport joined; letting the row age out');
-                return;
-            }
-
-            const { error } = await this.client
-                .from('mcp_devices')
-                .update({ last_seen: new Date().toISOString(), status: 'online' })
-                .eq('id', deviceId);
-
-            if (error) {
-                console.error('[DEBUG] Heartbeat update failed:', error.message);
-                await captureRemote('remote_channel_heartbeat_error', { error });
-            } else {
-                console.debug('[DEBUG] last_seen bookkeeping write ok:', deviceId);
-            }
-        } catch (error: any) {
-            console.error('Heartbeat failed:', error.message);
-            await captureRemote('remote_channel_heartbeat_error', { error });
+        // Skip the write entirely when no transport is up. Bumping last_seen
+        // on a deaf device would keep its row perpetually young, so the
+        // server's staleness sweep could never age it out and correct a
+        // stale 'online' — and that row is what dispatch reads. Staying
+        // silent lets the sweep do its job.
+        if (!this.isReachable()) {
+            console.debug('[DEBUG] Skipping heartbeat write — no transport joined; letting the row age out');
+            return;
         }
+        // Queued, so a drop's 'offline' queued after it always lands last.
+        // setOnlineStatus also refreshes last_seen and reports a failed write.
+        await this.queueStatusWrite('online');
     }
 
     startHeartbeat(deviceId: string) {
         console.debug('[DEBUG] Starting heartbeat for device:', deviceId);
-        this.heartbeatDeviceId = deviceId;
+        this.realtimeHealth.setDevice(deviceId);
+        this.realtimeHealth.start();
         this.connectionCheckInterval = setInterval(() => {
             this.checkConnectionHealth();
         }, 10000);
 
-        // Bookkeeping last_seen write. Self-rescheduling rather than a fixed
-        // setInterval so the cadence can follow the tier: a device that
-        // withdraws the capability flag must fall back to the fast legacy
-        // cadence immediately, not 30 minutes later.
-        this.scheduleHeartbeat();
+        // Bookkeeping last_seen write. A fixed interval, so a slow write never
+        // pushes the next one past the dashboard's freshness window.
+        this.heartbeatInterval = setInterval(() => {
+            this.updateHeartbeat().catch(() => { /* logged inside */ });
+        }, HEARTBEAT_INTERVAL_MS);
         this.startTokenRefresh();
-        console.debug(`[DEBUG] Heartbeat started - connectionCheck: 10s, last_seen: ${this.heartbeatIntervalMs()}ms, tokenRefresh: ${TOKEN_REFRESH_INTERVAL_MS}ms`);
+        console.debug(`[DEBUG] Heartbeat started - connectionCheck: 10s, last_seen: ${HEARTBEAT_INTERVAL_MS}ms, tokenRefresh: ${TOKEN_REFRESH_INTERVAL_MS}ms`);
     }
 
     private async refreshTokenNow(): Promise<void> {
@@ -1443,25 +1759,9 @@ export class RemoteChannel {
         }
     }
 
-    /** Arm (or re-arm) the last_seen timer at the current tier's cadence. */
-    private scheduleHeartbeat(): void {
-        if (this.heartbeatInterval) {
-            clearTimeout(this.heartbeatInterval);
-            this.heartbeatInterval = null;
-        }
-        if (!this.heartbeatDeviceId) return;
-        this.heartbeatInterval = setTimeout(async () => {
-            if (this.heartbeatDeviceId) {
-                await this.updateHeartbeat(this.heartbeatDeviceId);
-            }
-            this.scheduleHeartbeat(); // re-read the tier every tick
-        }, this.heartbeatIntervalMs());
-    }
-
     stopHeartbeat() {
-        this.heartbeatDeviceId = null;
         if (this.heartbeatInterval) {
-            clearTimeout(this.heartbeatInterval);
+            clearInterval(this.heartbeatInterval);
             this.heartbeatInterval = null;
         }
         if (this.connectionCheckInterval) {
@@ -1483,8 +1783,9 @@ export class RemoteChannel {
 
         const { error } = await this.client
             .from('mcp_devices')
-            .update({ status: status, last_seen: new Date().toISOString() })
-            .eq('id', deviceId);
+            .update({ status: status, last_seen: 'now' })
+            .eq('id', deviceId)
+            .abortSignal(this.deviceRowWriteSignal());
 
         if (error) {
             console.error(`[DEBUG] Failed to set status ${status}:`, error.message);
@@ -1556,7 +1857,9 @@ export class RemoteChannel {
             console.debug('[DEBUG] Spawning blocking update script:', scriptPath);
             console.debug('[DEBUG] Using node executable:', process.execPath);
 
-            const result = spawnSync('node', [
+            // The node running this device, by its full path: a bare 'node' is
+            // looked up in the working folder first on Windows
+            const result = spawnSync(process.execPath, [
                 scriptPath,
                 deviceId,
                 supabaseUrl,
@@ -1603,20 +1906,25 @@ export class RemoteChannel {
     }
 
     async unsubscribe() {
+        this.realtimeHealth.stop();
         // setOffline()'s durable write is the final word on `status` from here,
         // so stop the heartbeat and the channel callbacks from racing it. The
         // races that matter: a heartbeat tick firing as the signal arrives, and
         // SIGINT during recreateChannel()'s backoff, where the later join's
         // SUBSCRIBED would queue 'online' after the durable write.
         this.shuttingDown = true;
+        this.removeMqttRolloutListener?.();
+        this.removeMqttRolloutListener = null;
+        this.authGeneration++;
+        // Let shutdown continue while the MQTT queue finishes its current operation.
+        void this.updateMqttTransport(false);
         // Budget against device.ts's 5s force-exit, worst case:
         //   250 drain + 2x300 leave + 500 session + 3000 spawnSync = 4350ms.
         // In practice only the untrack bound binds — removeChannel/unsubscribe
         // set state='leaving' first, so their leave push resolves inline.
         const LEAVE_BOUND_MS = 300;
-        // Drain queued channel-callback writes. Can't drain an in-flight
-        // heartbeat PATCH (it doesn't use the chain), but the gate above stops
-        // any new one and an in-flight one started earlier.
+        // Drain queued status writes, the heartbeat's included; the gate above
+        // stops any new one.
         await Promise.race([this.statusWriteChain, this.sleep(250)]);
         if (this.channel) {
             // Leave presence on the graceful path (socket close covers the abrupt

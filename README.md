@@ -41,20 +41,20 @@ Desktop Commander is an enterprise-grade Model Context Protocol (MCP) host execu
 
 ### Process Isolation & Sidecar Topology
 
-```mermaid
-flowchart TD
-    subgraph Host["Host Environment (KcBs-MacBook-Air.local)"]
-        Launchd["launchd Daemon<br/>sh.desktopcommander.device"] --> Runner["runner.mjs<br/>PID: active (unbuffered I/O)"]
-        Runner --> DC["Desktop Commander Engine<br/>dist/index.js (MCP stdio)"]
-        
-        DC --> UDC_Engine["Resilient Fallback Engine<br/>cmd-fallback.ts (cat / cp / mv / ls)"]
-        DC --> RemoteSocket["Remote Realtime Socket<br/>mcp.desktopcommander.app"]
-        
-        AGY["Antigravity CLI / Local Agents"] --> DC
-        AGY --> AppleSidecar["Sidecar: apple-mcp<br/>bun run index.v2.ts (stdio)"]
-        AGY --> ComputerSidecar["Sidecar: computer-user<br/>native_macos.py / screencapture"]
-        AGY --> HindsightDB["Local Hindsight DB<br/>PostgreSQL socket :5432 / :8888"]
-    end
+For ChatGPT, Claude web, and other remote clients, see the [Remote device launchers](scripts/remote/README.md). They install Node.js when missing and run Desktop Commander Remote on macOS, Linux, or Windows.
+
+### Install in Claude Desktop
+
+Desktop Commander offers multiple installation methods for Claude Desktop.
+
+> **📋 Update & Uninstall Information:** Options 1, 2, 3, 4, and 6 have automatic updates. Option 5 requires manual updates. See below for details.
+
+<details>
+<summary><b>Option 1: Install through npx ⭐ Auto-Updates (Requires Node.js)</b></summary>
+
+Just run this in terminal:
+```
+npx @wonderwhy-er/desktop-commander@latest setup
 ```
 
 ### Why Sidecars Outperform Monoliths
